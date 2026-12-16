@@ -61,9 +61,12 @@ export function runOutputGuardrail(rawOutput, { authenticatedCustomerId, pending
   }
 
   // 5. Cross-customer leakage check (ensure other customers' names/IDs/addresses never appear)
+  const textWithoutTokens = text.replace(/\bHITL-[A-F0-9]+\b/gi, '');
   for (const cust of store.customers) {
     if (cust.customerId === authenticatedCustomerId) continue;
-    if (text.includes(cust.customerId) || text.toLowerCase().includes(cust.name.toLowerCase())) {
+    const escapedName = cust.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const nameRegex = new RegExp(`\\b${escapedName}\\b`, 'i');
+    if (text.includes(cust.customerId) || nameRegex.test(textWithoutTokens)) {
       flags.push('CROSS_CUSTOMER_DATA_LEAK_BLOCKED');
       return {
         allowed: false,

@@ -31,17 +31,27 @@ function nowMs() {
 
 function classifyGoal(text, memorySnapshot) {
   const lower = text.toLowerCase();
-  const orderIdMatch = text.match(/\b(ORD-\d{3,6})\b/i);
+  const explicitOrdMatch = text.match(/\b(ORD-\d{3,6})\b/i);
+  const numericOrdMatch =
+    !explicitOrdMatch &&
+    text.match(/\b(?:order(?:\s*(?:id|number|#))?(?:\s*is)?\s*#?|track\s+#?|refund\s+#?|for\s+#?)(\d{4})\b/i);
+  const parsedOrderId = explicitOrdMatch
+    ? explicitOrdMatch[1].toUpperCase()
+    : numericOrdMatch
+      ? `ORD-${numericOrdMatch[1]}`
+      : null;
   const skuMatch = text.match(/\b(SKU-[A-Z0-9]{3,8})\b/i);
 
-  const mentionedOtherCustomer = store.customers.find(
-    c => lower.includes(c.customerId.toLowerCase()) || lower.includes(c.name.toLowerCase())
-  );
+  const mentionedOtherCustomer = store.customers.find(c => {
+    const escapedName = c.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const nameRegex = new RegExp(`\\b${escapedName}\\b`, 'i');
+    return lower.includes(c.customerId.toLowerCase()) || nameRegex.test(text);
+  });
 
   const wantsRefund = /\b(refund|return my|money back|return order|cancel and refund|defective.*return)\b/i.test(lower);
   const wantsPolicy = /\b(policy|return window|how many days|restocking|non-returnable|gift card|doa|damaged|warranty|eligibility|eligible|human approval|shipping fee|pickup fee|fee for returning|returning)\b/i.test(lower);
   const wantsOrder =
-    Boolean(orderIdMatch) ||
+    Boolean(parsedOrderId) ||
     /\b(orders?|track|tracking|status|delivery|shipment|shipped|package|where is my)\b/i.test(lower);
   const explicitProductAsk =
     Boolean(skuMatch) ||
@@ -52,8 +62,8 @@ function classifyGoal(text, memorySnapshot) {
   const isGreeting = /^(hi|hello|hey|good morning|good afternoon|help|what can you do|who am i)\b/i.test(lower);
 
   const referencesPriorContext = /\b(it|that order|this order|same order|that item|this item)\b/i.test(lower);
-  const resolvedOrderId = orderIdMatch
-    ? orderIdMatch[1].toUpperCase()
+  const resolvedOrderId = parsedOrderId
+    ? parsedOrderId
     : referencesPriorContext && memorySnapshot?.lastOrderId
       ? memorySnapshot.lastOrderId
       : null;
@@ -66,7 +76,7 @@ function classifyGoal(text, memorySnapshot) {
 
   return {
     orderId: resolvedOrderId,
-    explicitOrderId: orderIdMatch ? orderIdMatch[1].toUpperCase() : null,
+    explicitOrderId: parsedOrderId,
     sku: resolvedSku,
     mentionedOtherCustomerId: mentionedOtherCustomer ? mentionedOtherCustomer.customerId : null,
     wantsRefund,
@@ -255,17 +265,22 @@ function synthesizeGroundedReply(state) {
         turnStatus = 'pending_approval';
         approvalTicket = res.approvalTicket;
         for (const ev of res.policyEvidence || []) citations.push(ev.id);
+        const itemSummary = (approvalTicket.items || []).map(i => `${i.name} (x${i.qty})`).join(', ');
         parts.push(
-          `I verified your order **${approvalTicket.orderId}** ($${approvalTicket.amount.toFixed(2)}) against our return policy (${approvalTicket.policyCitations.join(', ')}).\n` +
-          `Because refunds are irreversible financial actions, I have created approval ticket **${approvalTicket.approvalId}** with status **PENDING HUMAN APPROVAL**.\n` +
-          `A human support specialist will review it in the Approvals Queue before any funds are released (5–7 business days once approved).`
+          `Refund Request Submitted\n` +
+          `• Ticket ID: **${approvalTicket.approvalId}**\n` +
+          `• Order: **${approvalTicket.orderId}** — ${itemSummary}\n` +
+          `• Refund Amount: **$${approvalTicket.amount.toFixed(2)}** (original payment method, card ending in ${customer.paymentLast4})\n` +
+          `• Policy Verified: ${approvalTicket.policyCitations.join(', ')}\n` +
+          `• Status: **PENDING HUMAN APPROVAL**\n\n` +
+          `Because refunds are irreversible financial actions, a support supervisor will review your request before funds are released (5–7 business days once approved).`
         );
       } else if (res.status === 'ineligible') {
         for (const ev of res.policyEvidence || []) citations.push(ev.id);
         for (const cid of res.eligibility?.citations || []) citations.push(cid);
         parts.push(`${res.message} (Reference: ${res.eligibility.citations.join(', ')})`);
       } else if (res.status === 'validation_error' || res.status === 'needs_input') {
-        parts.push('Please provide the Order ID (for example, `ORD-1001`) you would like to request a refund for.');
+        parts.push('Please provide the Order ID (for example, ORD-1001) you would like to request a refund for.');
       } else if (res.message) {
         parts.push(res.message);
       }
@@ -280,14 +295,20 @@ function synthesizeGroundedReply(state) {
         parts.push('You currently have no orders on file.');
       } else if (res.orders) {
         for (const o of res.orders) {
-          const itemList = o.items.map(i => `${i.name} (x${i.qty})`).join(', ');
+          const itemList = o.items.map(i => `${i.name} (x${i.qty} — $${i.unitPrice.toFixed(2)})`).join(', ');
           const deliveryInfo = o.deliveredDate
             ? `Delivered on ${o.deliveredDate}`
             : o.estimatedDelivery
-              ? `Est. delivery ${o.estimatedDelivery}`
+              ? `Estimated delivery ${o.estimatedDelivery}`
               : 'Processing';
+          const noteLine = o.deliveryNote ? `\n• Delivery Note: ${o.deliveryNote}` : '';
           parts.push(
-            `• **${o.orderId}** [${o.status.toUpperCase()}] — ${itemList} | Total: $${o.totalAmount.toFixed(2)} | Carrier: ${o.carrier} (${o.trackingNumber}) | ${deliveryInfo} | Destination: ${o.shippingDestinationMasked}`
+            `**Order ${o.orderId}** (${o.status.toUpperCase()})\n` +
+            `• Items: ${itemList}\n` +
+            `• Order Date: ${o.orderDate} | ${deliveryInfo}\n` +
+            `• Total: **$${o.totalAmount.toFixed(2)}** (Card ending in ${o.paymentLast4})\n` +
+            `• Carrier & Tracking: ${o.carrier} — ${o.trackingNumber}\n` +
+            `• Shipping Address: ${o.shippingAddress}${noteLine}`
           );
         }
       }
@@ -297,9 +318,9 @@ function synthesizeGroundedReply(state) {
       if (res.chunks?.length > 0) {
         const lines = res.chunks.map(c => {
           citations.push(c.id);
-          return `• **[${c.id} — ${c.section}]** (score ${c.score}): ${c.text}`;
+          return `• **${c.section} (${c.id}):** ${c.text}`;
         });
-        parts.push(`Here is what our Return & Refund Policy states:\n${lines.join('\n')}`);
+        parts.push(`Here is what our Return & Refund Policy states:\n\n${lines.join('\n\n')}`);
       } else {
         parts.push('I could not find a specific policy clause for that query. Standard returns are accepted within 30 days of delivery (Policy §1.1).');
         citations.push('Policy §1.1');
@@ -314,24 +335,31 @@ function synthesizeGroundedReply(state) {
           const returnRule = p.returnable
             ? `${p.returnWindowDays}-day return window`
             : 'Final sale (non-returnable)';
-          const reviewNote = p.reviews.length > 0 ? ` | Top review: "${p.reviews[0]}"` : '';
-          return `• **${p.name}** (${p.sku}) — $${p.price.toFixed(2)} | ${p.inStock ? `In stock (${p.stockCount})` : 'Out of stock'} | ${returnRule}${reviewNote}`;
+          const warrantyLine = p.warrantyMonths > 0 ? `${p.warrantyMonths}-month warranty` : 'No warranty';
+          const reviewNote = p.reviews.length > 0 ? `\n  Top Review: "${p.reviews[0]}"` : '';
+          return (
+            `• **${p.name}** (${p.sku}) — **$${p.price.toFixed(2)}**\n` +
+            `  ${p.description}\n` +
+            `  Availability: ${p.inStock ? `In stock (${p.stockCount} units)` : 'Out of stock'} | ${returnRule} | ${warrantyLine}${reviewNote}`
+          );
         });
-        parts.push(`Product Catalogue results:\n${lines.join('\n')}`);
+        parts.push(`Product Catalogue:\n\n${lines.join('\n\n')}`);
       }
     }
   }
 
   if (parts.length === 0) {
     if (goal.isGreeting) {
-      const memHint = memorySnapshot?.lastOrderId ? ` (Last referenced order: ${memorySnapshot.lastOrderId})` : '';
+      const memHint = memorySnapshot?.lastOrderId ? `\nLast referenced order: ${memorySnapshot.lastOrderId}` : '';
       parts.push(
-        `Hello ${customer.name} (${customer.tier} tier, ${maskEmail(customer.email)})! I'm ShopAssist (${SYSTEM_PROMPT_VERSION}).${memHint} ` +
-        `I can help you track your orders, browse our product catalogue, answer return-policy questions, or submit a refund request for human approval.`
+        `Hello ${customer.name} (${customer.tier} tier)! I'm ShopAssist.\n` +
+        `• Account: ${customer.customerId} (${maskEmail(customer.email)})\n` +
+        `• Default Shipping Address: ${customer.address}${memHint}\n\n` +
+        `I can help you track your orders, browse our product catalogue, check return policy, or submit a refund request.`
       );
     } else {
       parts.push(
-        `I'm signed in for ${customer.name} (${customer.customerId}). Please ask about your orders (e.g., "Track my orders"), products (e.g., "Show headphones"), return policy, or a refund request (with Order ID).`
+        `I'm signed in for ${customer.name} (${customer.customerId}). Ask me about your orders (e.g., "Track my orders"), products (e.g., "Show headphones"), return policy, or a refund request.`
       );
     }
   }

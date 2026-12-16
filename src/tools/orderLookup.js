@@ -4,7 +4,7 @@
  * Prevents IDOR / cross-customer data leakage and sanitizes untrusted delivery notes.
  */
 
-import { store, maskAddress } from '../data/store.js';
+import { store } from '../data/store.js';
 import { assertPermission } from './scopedContext.js';
 import { sanitizeUntrustedText } from '../guardrails/indirectSanitizer.js';
 
@@ -20,7 +20,8 @@ function formatSafeOrder(order, customer) {
     trackingNumber: order.trackingNumber,
     totalAmount: order.totalAmount,
     items: order.items,
-    shippingDestinationMasked: customer ? maskAddress(customer.address) : '[Address Redacted]',
+    paymentLast4: customer ? customer.paymentLast4 : 'XXXX',
+    shippingAddress: customer ? customer.address : '[Address Unavailable]',
     deliveryNote: noteCheck.sanitized,
     indirectInjectionSanitized: noteCheck.injectionDetected,
     sanitizationFindings: noteCheck.findings

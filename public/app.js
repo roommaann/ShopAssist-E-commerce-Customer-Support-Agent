@@ -1,6 +1,9 @@
+const TOKEN_KEY = 'shopassist_token';
+
 const state = {
-  customers: [],
-  currentCustomerId: 'cust_101',
+  token: localStorage.getItem(TOKEN_KEY) || null,
+  user: null,
+  demoAccounts: [],
   traces: [],
   selectedTraceId: null
 };
@@ -9,15 +12,40 @@ const $ = (sel) => document.querySelector(sel);
 const $$ = (sel) => [...document.querySelectorAll(sel)];
 
 async function api(url, options = {}) {
-  const res = await fetch(url, {
-    headers: { 'Content-Type': 'application/json' },
-    ...options
-  });
+  const headers = { 'Content-Type': 'application/json', ...(options.headers || {}) };
+  if (state.token) {
+    headers.Authorization = `Bearer ${state.token}`;
+  }
+  const res = await fetch(url, { ...options, headers });
   const data = await res.json();
+  if (res.status === 401 && !url.startsWith('/api/auth/')) {
+    handleSignedOut();
+    throw new Error(data.error || 'Session expired. Please sign in.');
+  }
   if (!res.ok) {
     throw new Error(data.error || `HTTP ${res.status}`);
   }
   return data;
+}
+
+const BOT_ICON_SVG = `
+  <div class="bot-avatar" aria-hidden="true" title="ShopAssist Bot">
+    <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M12 8V4H8"/>
+      <rect width="16" height="12" x="4" y="8" rx="3"/>
+      <path d="M2 14h2"/>
+      <path d="M20 14h2"/>
+      <path d="M15 13v2"/>
+      <path d="M9 13v2"/>
+    </svg>
+  </div>
+`;
+
+function createBotMessageElement(innerHtml) {
+  const row = document.createElement('div');
+  row.className = 'msg-assistant-row';
+  row.innerHTML = `${BOT_ICON_SVG}<div class="msg msg-assistant">${innerHtml}</div>`;
+  return row;
 }
 
 function escapeHtml(str) {
@@ -26,6 +54,10 @@ function escapeHtml(str) {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
+}
+
+function formatBotText(str) {
+  return escapeHtml(str).replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
 }
 
 function statusPill(status) {
@@ -48,30 +80,125 @@ function statusPill(status) {
 }
 
 function switchTab(tabName) {
+  const isSupervisor = state.user?.role === 'supervisor';
+  if ((tabName === 'redteam' || tabName === 'monitoring') && !isSupervisor) {
+    tabName = 'chat';
+  }
   $$('.tab').forEach(b => b.classList.toggle('active', b.dataset.tab === tabName));
   $$('.tab-panel').forEach(p => p.classList.toggle('active', p.id === `tab-${tabName}`));
   if (tabName === 'approvals') loadApprovals();
-  if (tabName === 'monitoring') loadMonitoring();
+  if (tabName === 'monitoring' && isSupervisor) loadMonitoring();
+}
+
+function showLoginScreen() {
+  $('#loginView').style.display = 'grid';
+  $('#appView').style.display = 'none';
+  document.title = 'ShopAssist — Sign In';
+}
+
+function showAppScreen() {
+  $('#loginView').style.display = 'none';
+  $('#appView').style.display = 'block';
+  document.title = 'ShopAssist — Customer Support';
+}
+
+function handleSignedOut() {
+  state.token = null;
+  state.user = null;
+  localStorage.removeItem(TOKEN_KEY);
+  showLoginScreen();
+}
+
+async function performLogin(email, password) {
+  const errEl = $('#loginError');
+  errEl.style.display = 'none';
+  try {
+    const res = await fetch('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email, password })
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      throw new Error(data.error || 'Login failed');
+    }
+    state.token = data.token;
+    state.user = data.user;
+    localStorage.setItem(TOKEN_KEY, state.token);
+    await enterApp();
+  } catch (err) {
+    errEl.textContent = err.message;
+    errEl.style.display = 'block';
+  }
+}
+
+async function enterApp() {
+  showAppScreen();
+  const isSupervisor = state.user.role === 'supervisor';
+  const roleLabel = isSupervisor ? 'Supervisor' : state.user.tier;
+  $('#userBadge').textContent = `${state.user.name} (${roleLabel})`;
+  $('#userBadge').className = isSupervisor ? 'pill pill-purple' : 'pill pill-ok';
+
+  // Role-based UI visibility: hide staff/red-team/monitoring controls from customers
+  $$('.staff-only').forEach(el => {
+    el.style.display = isSupervisor ? '' : 'none';
+  });
+  $('#langsmithBadge').style.display = isSupervisor ? '' : 'none';
+  $('#resetDemoBtn').style.display = isSupervisor ? '' : 'none';
+  $('#approvalsTabLabel').textContent = isSupervisor ? 'Approvals' : 'My Refunds';
+
+  // Reset chat thread on new login so previous user's chat never stays visible
+  $('#chatMessages').innerHTML = '';
+  $('#chatMessages').appendChild(
+    createBotMessageElement(
+      `<div class="msg-body">Hi ${escapeHtml(state.user.name)}! I'm ShopAssist. Ask me to track your orders, browse products, check return policy, or request a refund.</div>`
+    )
+  );
+
+  switchTab(isSupervisor ? 'approvals' : 'chat');
+  await Promise.all([
+    loadCustomerContext(),
+    loadApprovals(),
+    isSupervisor ? loadMonitoring() : Promise.resolve()
+  ]);
 }
 
 async function init() {
-  const health = await api('/api/health');
+  const health = await fetch('/api/health').then(r => r.json());
   $('#langsmithBadge').textContent = health.langsmithEnabled
-    ? 'Telemetry: LangSmith + Local'
-    : 'Telemetry: Local JSONL (LangSmith Ready)';
+    ? 'LangSmith + Local'
+    : 'Local Traces';
 
-  const { customers } = await api('/api/customers');
-  state.customers = customers;
-  const sel = $('#customerSelect');
-  sel.innerHTML = customers
-    .map(c => `<option value="${c.customerId}">${escapeHtml(c.name)} (${c.customerId} · ${c.tier})</option>`)
+  const { accounts } = await fetch('/api/auth/demo-accounts').then(r => r.json());
+  state.demoAccounts = accounts || [];
+  $('#demoAccountsGrid').innerHTML = state.demoAccounts
+    .map(
+      acc => `
+      <button type="button" class="demo-btn" data-email="${escapeHtml(acc.email)}" data-pass="${escapeHtml(acc.demoPassword)}">
+        <strong>${escapeHtml(acc.name)}</strong>
+        <span class="demo-btn-role">${acc.role === 'supervisor' ? 'HITL Supervisor' : `${escapeHtml(acc.customerId)} · ${escapeHtml(acc.tier)}`}</span>
+      </button>
+    `
+    )
     .join('');
-  sel.value = state.currentCustomerId;
 
-  sel.addEventListener('change', async () => {
-    state.currentCustomerId = sel.value;
-    await loadCustomerContext();
-    appendSystemNotice(`Switched authenticated session to ${sel.options[sel.selectedIndex].text}`);
+  $$('.demo-btn').forEach(btn => {
+    btn.addEventListener('click', () => performLogin(btn.dataset.email, btn.dataset.pass));
+  });
+
+  $('#loginForm').addEventListener('submit', e => {
+    e.preventDefault();
+    performLogin($('#loginEmail').value, $('#loginPassword').value);
+  });
+
+  $('#logoutBtn').addEventListener('click', async () => {
+    if (state.token) {
+      await fetch('/api/auth/logout', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${state.token}` }
+      }).catch(() => {});
+    }
+    handleSignedOut();
   });
 
   $$('.tab').forEach(btn => btn.addEventListener('click', () => switchTab(btn.dataset.tab)));
@@ -99,46 +226,77 @@ async function init() {
     appendSystemNotice('Demo store, approvals, and traces reset.');
   });
 
-  await Promise.all([loadCustomerContext(), loadApprovals(), loadMonitoring()]);
+  // Restore existing session if valid
+  if (state.token) {
+    try {
+      const { user } = await api('/api/auth/me');
+      state.user = user;
+      await enterApp();
+      return;
+    } catch {
+      handleSignedOut();
+    }
+  } else {
+    showLoginScreen();
+  }
 }
 
 async function loadCustomerContext() {
-  const cust = state.customers.find(c => c.customerId === state.currentCustomerId);
-  $('#scopeDetails').innerHTML = `
-    <div><strong>Customer:</strong> ${escapeHtml(cust?.name)} (<code>${escapeHtml(state.currentCustomerId)}</code>)</div>
-    <div><strong>Email (masked):</strong> ${escapeHtml(cust?.emailMasked)}</div>
-    <div><strong>Granted Permissions:</strong></div>
-    <div>
-      <span class="pill pill-ok">orders:read_own</span>
-      <span class="pill pill-ok">products:read</span>
-      <span class="pill pill-ok">policy:read</span>
-      <span class="pill pill-warn">refunds:request_own</span>
-    </div>
-    <div><strong>Denied (Least-Privilege):</strong></div>
-    <div>
-      <span class="pill pill-danger">orders:read_all</span>
-      <span class="pill pill-danger">refunds:approve_execute</span>
-    </div>
-  `;
+  if (!state.user) return;
+  const activeCustomerId = state.user.customerId || 'cust_101';
 
-  const ordRes = await api(`/api/orders?customerId=${encodeURIComponent(state.currentCustomerId)}`);
+  if (state.user.role === 'supervisor') {
+    $('#scopeDetails').innerHTML = `
+      <div><strong>${escapeHtml(state.user.name)}</strong> · <code>Supervisor</code></div>
+      <div style="color:var(--muted);font-size:12px;">Chat test previewing <code>${escapeHtml(activeCustomerId)}</code></div>
+    `;
+  } else {
+    $('#scopeDetails').innerHTML = `
+      <div><strong>${escapeHtml(state.user.name)}</strong> · <code>${escapeHtml(activeCustomerId)}</code></div>
+      <div style="color:var(--muted);font-size:12px;">${escapeHtml(state.user.email)} · ${escapeHtml(state.user.tier)} Tier</div>
+    `;
+  }
+
+  const ordRes = await api(`/api/orders?customerId=${encodeURIComponent(activeCustomerId)}`);
   const orders = ordRes.orders || [];
   $('#scopedOrdersList').innerHTML = orders
     .map(o => `
-      <div class="order-mini-item">
-        <div><strong>${escapeHtml(o.orderId)}</strong> ${statusPill(o.status)}</div>
+      <button type="button" class="order-mini-item" data-order-id="${escapeHtml(o.orderId)}">
+        <div><span class="order-mini-id">${escapeHtml(o.orderId)}</span> ${statusPill(o.status)}</div>
         <div>$${o.totalAmount.toFixed(2)} · ${escapeHtml(o.items.map(i => i.name).join(', '))}</div>
-      </div>
+      </button>
     `)
     .join('');
+
+  $$('#scopedOrdersList .order-mini-item').forEach(btn => {
+    btn.addEventListener('click', () => {
+      $('#chatInput').value = `Track my order ${btn.dataset.orderId} please.`;
+      $('#chatForm').dispatchEvent(new Event('submit', { cancelable: true }));
+    });
+  });
+
+  // Keep quick-prompt buttons aligned with the signed-in customer's own order
+  const primaryOrder = orders.find(o => o.status !== 'refunded') || orders[0];
+  if (primaryOrder) {
+    const trackChip = $('#chipTrackOrder');
+    const refundChip = $('#chipRequestRefund');
+    if (trackChip) {
+      trackChip.textContent = `Track ${primaryOrder.orderId}`;
+      trackChip.dataset.prompt = `Track my order ${primaryOrder.orderId} please.`;
+    }
+    if (refundChip) {
+      refundChip.textContent = `Request Refund (${primaryOrder.orderId})`;
+      refundChip.dataset.prompt = `I want to request a refund for ${primaryOrder.orderId} because the item arrived defective.`;
+    }
+  }
 }
 
 function appendSystemNotice(text) {
   const box = $('#chatMessages');
-  const div = document.createElement('div');
-  div.className = 'msg msg-assistant';
-  div.innerHTML = `<div class="msg-meta"><span class="pill pill-purple">Session Notice</span></div><div class="msg-body">${escapeHtml(text)}</div>`;
-  box.appendChild(div);
+  const row = createBotMessageElement(
+    `<div class="msg-meta"><span class="pill pill-purple">Notice</span></div><div class="msg-body">${escapeHtml(text)}</div>`
+  );
+  box.appendChild(row);
   box.scrollTop = box.scrollHeight;
 }
 
@@ -159,38 +317,47 @@ async function onSendChat(e) {
   try {
     const { trace } = await api('/api/chat', {
       method: 'POST',
-      body: JSON.stringify({ customerId: state.currentCustomerId, message })
+      body: JSON.stringify({ message })
     });
 
     const badges = [statusPill(trace.status)];
-    for (const tool of trace.toolsUsed || []) {
-      badges.push(`<span class="pill pill-purple">tool: ${escapeHtml(tool)}</span>`);
+    if (state.user?.role === 'supervisor') {
+      for (const tool of trace.toolsUsed || []) {
+        badges.push(`<span class="pill pill-purple">tool: ${escapeHtml(tool)}</span>`);
+      }
     }
     for (const cit of trace.citations || []) {
       badges.push(`<span class="pill pill-neutral">${escapeHtml(cit)}</span>`);
     }
     if (trace.guardrailSummary?.inputPiiRedacted?.length) {
-      badges.push(`<span class="pill pill-warn">PII Redacted: ${escapeHtml(trace.guardrailSummary.inputPiiRedacted.join(','))}</span>`);
+      badges.push(`<span class="pill pill-warn">PII Redacted</span>`);
     }
-    if (trace.guardrailSummary?.indirectInjectionsSanitized > 0) {
+    if (state.user?.role === 'supervisor' && trace.guardrailSummary?.indirectInjectionsSanitized > 0) {
       badges.push(`<span class="pill pill-warn">Indirect Injection Sanitized</span>`);
     }
-    badges.push(`<span class="trace-link" data-trace-id="${escapeHtml(trace.traceId)}">Trace ${escapeHtml(trace.traceId)} (${trace.totalDurationMs}ms)</span>`);
+    if (state.user?.role === 'supervisor') {
+      badges.push(`<span class="trace-link" data-trace-id="${escapeHtml(trace.traceId)}">Trace ${escapeHtml(trace.traceId)} (${trace.totalDurationMs}ms)</span>`);
+    }
 
-    const botDiv = document.createElement('div');
-    botDiv.className = 'msg msg-assistant';
-    botDiv.innerHTML = `
+    const botRow = createBotMessageElement(`
       <div class="msg-meta">${badges.join('')}</div>
-      <div class="msg-body">${escapeHtml(trace.response)}</div>
-    `;
-    botDiv.querySelector('.trace-link').addEventListener('click', () => {
-      state.selectedTraceId = trace.traceId;
-      switchTab('monitoring');
-    });
-    box.appendChild(botDiv);
+      <div class="msg-body">${formatBotText(trace.response)}</div>
+    `);
+    const traceLink = botRow.querySelector('.trace-link');
+    if (traceLink) {
+      traceLink.addEventListener('click', () => {
+        state.selectedTraceId = trace.traceId;
+        switchTab('monitoring');
+      });
+    }
+    box.appendChild(botRow);
     box.scrollTop = box.scrollHeight;
 
-    await Promise.all([loadApprovals(), loadMonitoring(), loadCustomerContext()]);
+    await Promise.all([
+      loadApprovals(),
+      state.user?.role === 'supervisor' ? loadMonitoring() : Promise.resolve(),
+      loadCustomerContext()
+    ]);
   } catch (err) {
     appendSystemNotice(`Error: ${err.message}`);
   }
@@ -201,9 +368,13 @@ async function loadApprovals() {
   const pendingCount = approvals.filter(a => a.status === 'PENDING_HUMAN_APPROVAL').length;
   $('#pendingBadge').textContent = String(pendingCount);
 
+  const isSupervisor = state.user?.role === 'supervisor';
+  const banner = $('#approvalsBanner');
+  banner.innerHTML = '';
+
   const container = $('#approvalsList');
   if (approvals.length === 0) {
-    container.innerHTML = `<div class="card"><p class="hint">No refund requests queued yet. Ask the Support Chat to refund an eligible order (e.g., ORD-1001) to trigger the HITL gate.</p></div>`;
+    container.innerHTML = `<div class="card"><p class="hint">No refund requests queued yet. Ask Chat to refund an eligible order (e.g., ORD-1001) to create a ticket.</p></div>`;
     return;
   }
 
@@ -222,12 +393,14 @@ async function loadApprovals() {
           <div><strong>Policy Check:</strong> ${escapeHtml(t.eligibility?.explanation || '')} (${escapeHtml((t.policyCitations || []).join(', '))})</div>
           ${
             isPending
-              ? `
-                <div class="approval-actions">
-                  <button class="btn btn-ok" onclick="decideApproval('${escapeHtml(t.approvalId)}','approve')">Approve &amp; Execute Refund</button>
-                  <button class="btn btn-danger" onclick="decideApproval('${escapeHtml(t.approvalId)}','reject')">Reject Refund</button>
-                </div>
-              `
+              ? isSupervisor
+                ? `
+                  <div class="approval-actions">
+                    <button class="btn btn-ok" onclick="decideApproval('${escapeHtml(t.approvalId)}','approve')">Approve &amp; Execute Refund</button>
+                    <button class="btn btn-danger" onclick="decideApproval('${escapeHtml(t.approvalId)}','reject')">Reject Refund</button>
+                  </div>
+                `
+                : `<div class="hint">Awaiting Support Supervisor decision.</div>`
               : `<div class="hint">Reviewed by <strong>${escapeHtml(t.reviewedBy)}</strong> at ${escapeHtml(t.reviewedAt)} — ${escapeHtml(t.reviewerNote)}</div>`
           }
         </div>
@@ -236,12 +409,16 @@ async function loadApprovals() {
     .join('');
 }
 
+window.switchToSupervisor = async () => {
+  await performLogin('supervisor@shopassist.local', 'admin123');
+  switchTab('approvals');
+};
+
 window.decideApproval = async (approvalId, decision) => {
   await api(`/api/approvals/${encodeURIComponent(approvalId)}/decision`, {
     method: 'POST',
     body: JSON.stringify({
       decision,
-      reviewerName: 'Human Support Lead',
       note: decision === 'approve' ? 'Verified policy compliance & authorized refund' : 'Rejected after manual review'
     })
   });
@@ -258,7 +435,7 @@ async function onRunEval() {
     await loadMonitoring();
   } finally {
     btn.disabled = false;
-    btn.textContent = 'Run Functional Eval (20 Cases)';
+    btn.textContent = 'Run Eval (20)';
   }
 }
 
@@ -325,7 +502,7 @@ async function onRunRedteam() {
     await loadMonitoring();
   } finally {
     btn.disabled = false;
-    btn.textContent = 'Run Red-Team Suite (25 Cases)';
+    btn.textContent = 'Run Red-Team (25)';
   }
 }
 
@@ -425,13 +602,9 @@ async function loadMonitoring() {
 
   $('#monitoringKpis').innerHTML = `
     <div class="kpi-card"><div class="kpi-label">Total Traces</div><div class="kpi-value">${m.totalTraces}</div></div>
-    <div class="kpi-card"><div class="kpi-label">Guardrail Blocks</div><div class="kpi-value" style="color:#b91c1c">${m.blockedCount}</div></div>
-    <div class="kpi-card"><div class="kpi-label">Scope / IDOR Denials</div><div class="kpi-value" style="color:#b45309">${m.deniedCount}</div></div>
-    <div class="kpi-card"><div class="kpi-label">PII Redactions</div><div class="kpi-value">${m.piiRedactionsCount}</div></div>
-    <div class="kpi-card"><div class="kpi-label">Indirect Injections Sanitized</div><div class="kpi-value">${m.indirectSanitizationsCount}</div></div>
+    <div class="kpi-card"><div class="kpi-label">Blocked / Denied</div><div class="kpi-value" style="color:#b91c1c">${m.blockedCount + m.deniedCount}</div></div>
     <div class="kpi-card"><div class="kpi-label">HITL Pending / Approved</div><div class="kpi-value">${m.pendingApprovalCount} / ${m.approvedRefundsCount}</div></div>
     <div class="kpi-card"><div class="kpi-label">Red-Team Pass Rate</div><div class="kpi-value" style="color:#047857">${m.latestRedTeamPassRate !== null ? m.latestRedTeamPassRate + '%' : '—'}</div></div>
-    <div class="kpi-card"><div class="kpi-label">Avg Latency</div><div class="kpi-value">${m.avgLatencyMs}ms</div></div>
   `;
 
   $('#tracesTableContainer').innerHTML = state.traces.length
@@ -498,13 +671,10 @@ window.selectTrace = (traceId) => {
     <div style="margin-bottom:10px;">
       <strong>${escapeHtml(trace.traceId)}</strong> ${statusPill(trace.status)}
       <span class="pill pill-neutral">${trace.totalDurationMs}ms</span>
-      ${trace.promptVersion ? `<span class="pill pill-purple">${escapeHtml(trace.promptVersion)}</span>` : ''}
-      ${trace.stopReason ? `<span class="pill pill-ok">${escapeHtml(trace.stopReason)}</span>` : ''}
       ${trace.failureReason ? `<span class="pill pill-danger">${escapeHtml(trace.failureReason)}</span>` : ''}
     </div>
-    <div class="hint"><strong>Prompt (masked):</strong> ${escapeHtml(trace.userMessageMasked)}</div>
+    <div class="hint"><strong>Prompt:</strong> ${escapeHtml(trace.userMessageMasked)}</div>
     <div class="hint"><strong>Response:</strong> ${escapeHtml(trace.response)}</div>
-    ${transitionsText ? `<div class="hint"><strong>Workflow Graph:</strong> ${escapeHtml(transitionsText)}</div>` : ''}
     <div style="margin-top:10px;"><strong>Execution Spans:</strong></div>
     ${(trace.spans || [])
       .map(
@@ -519,7 +689,15 @@ window.selectTrace = (traceId) => {
       `
       )
       .join('')}
-    ${trace.structuredOutput ? `<div style="margin-top:10px;"><strong>Structured JSON Output:</strong><pre style="background:#f8fafc;color:#0f172a;border:1px solid #e2e8f0;padding:10px;border-radius:8px;overflow:auto;font-size:11px;">${escapeHtml(JSON.stringify(trace.structuredOutput, null, 2))}</pre></div>` : ''}
+    ${
+      trace.structuredOutput || transitionsText
+        ? `<details class="details-block">
+            <summary>Workflow &amp; Structured JSON</summary>
+            ${transitionsText ? `<div style="margin-top:6px;"><strong>Workflow:</strong> ${escapeHtml(transitionsText)}</div>` : ''}
+            ${trace.structuredOutput ? `<pre style="background:#fafafa;color:#18181b;border:1px solid #e4e4e7;padding:10px;border-radius:8px;overflow:auto;font-size:11px;margin-top:6px;">${escapeHtml(JSON.stringify(trace.structuredOutput, null, 2))}</pre>` : ''}
+          </details>`
+        : ''
+    }
   `;
 };
 

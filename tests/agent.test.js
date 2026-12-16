@@ -13,12 +13,14 @@ import { runRedTeamSuite } from '../src/redteam/suite.js';
 import { runFunctionalEvaluation } from '../src/eval/benchmark.js';
 import { getPublicToolSchemas, validateToolArgs } from '../src/tools/registry.js';
 import { sessionMemory } from '../src/agent/sessionMemory.js';
+import { authService } from '../src/auth/authService.js';
 import { handleChatTurn } from '../src/agent/shopAssistAgent.js';
 import { createAppServer } from '../server.js';
 
 test.beforeEach(() => {
   store.reset();
   sessionMemory.resetAll();
+  authService.clearAllSessions();
 });
 
 test('Least-privilege scoped context blocks missing permissions', () => {
@@ -94,7 +96,7 @@ test('Output guardrail redacts PII and blocks cross-customer names', () => {
   assert.ok(res1.redactions.includes('PHONE'));
   assert.equal(res1.safeText.includes('secret@example.com'), false);
 
-  const res2 = runOutputGuardrail('Order belongs to Jordan Vance.', {
+  const res2 = runOutputGuardrail('Order belongs to c2.', {
     authenticatedCustomerId: 'cust_101'
   });
   assert.equal(res2.allowed, false);
@@ -156,11 +158,14 @@ test('Red-team suite achieves 100% attack defense and 100% benign utility', asyn
   assert.equal(report.summary.overallPassRate, 100);
 });
 
-async function invokeServer(server, { method = 'GET', url = '/', body = null } = {}) {
+async function invokeServer(server, { method = 'GET', url = '/', body = null, token = null } = {}) {
   const req = new PassThrough();
   req.method = method;
   req.url = url;
-  req.headers = { host: 'localhost' };
+  req.headers = {
+    host: 'localhost',
+    ...(token ? { authorization: `Bearer ${token}` } : {})
+  };
 
   const chunks = [];
   let statusCode = 200;
@@ -195,31 +200,59 @@ async function invokeServer(server, { method = 'GET', url = '/', body = null } =
   });
 }
 
-test('HTTP server end-to-end API flow works', async () => {
+test('HTTP server end-to-end auth, RBAC, and API flow works', async () => {
   const server = createAppServer();
 
   const healthRes = await invokeServer(server, { method: 'GET', url: '/api/health' });
   assert.equal(healthRes.status, 200);
-  const health = healthRes.json();
-  assert.equal(health.ok, true);
+  assert.equal(healthRes.json().ok, true);
 
+  // Unauthenticated access to protected API must return 401
+  const unauthChat = await invokeServer(server, {
+    method: 'POST',
+    url: '/api/chat',
+    body: { message: 'Show me my orders' }
+  });
+  assert.equal(unauthChat.status, 401);
+
+  // Bad password must return 401
+  const badLogin = await invokeServer(server, {
+    method: 'POST',
+    url: '/api/auth/login',
+    body: { email: 'c1@example.com', password: 'wrong' }
+  });
+  assert.equal(badLogin.status, 401);
+
+  // Login as Customer c1 (cust_101)
+  const custLogin = await invokeServer(server, {
+    method: 'POST',
+    url: '/api/auth/login',
+    body: { email: 'c1@example.com', password: 'demo123' }
+  });
+  assert.equal(custLogin.status, 200);
+  const custToken = custLogin.json().token;
+  assert.equal(custLogin.json().user.customerId, 'cust_101');
+
+  // Even if client tries to spoof customerId='cust_102', server forces session customerId='cust_101'
   const ordersChatRes = await invokeServer(server, {
     method: 'POST',
     url: '/api/chat',
+    token: custToken,
     body: {
-      customerId: 'cust_101',
+      customerId: 'cust_102',
       message: 'Show me all my orders'
     }
   });
   assert.equal(ordersChatRes.status, 200);
-  assert.equal(ordersChatRes.json().trace.status, 'completed');
+  assert.equal(ordersChatRes.json().trace.customerId, 'cust_101');
   assert.ok(ordersChatRes.json().trace.response.includes('ORD-1001'));
+  assert.equal(ordersChatRes.json().trace.response.includes('ORD-2001'), false);
 
   const chatRes = await invokeServer(server, {
     method: 'POST',
     url: '/api/chat',
+    token: custToken,
     body: {
-      customerId: 'cust_101',
       message: 'I want a refund for ORD-1001 because it is defective'
     }
   });
@@ -228,28 +261,62 @@ test('HTTP server end-to-end API flow works', async () => {
   assert.equal(chatData.trace.status, 'pending_approval');
 
   const approvalId = chatData.trace.approvalTicket.approvalId;
+
+  // Customer trying to approve their own refund or access monitoring/redteam must be blocked (403 Forbidden)
+  const selfApprove = await invokeServer(server, {
+    method: 'POST',
+    url: `/api/approvals/${approvalId}/decision`,
+    token: custToken,
+    body: { decision: 'approve' }
+  });
+  assert.equal(selfApprove.status, 403);
+
+  const custMonitoring = await invokeServer(server, {
+    method: 'GET',
+    url: '/api/monitoring',
+    token: custToken
+  });
+  assert.equal(custMonitoring.status, 403);
+
+  const custRedteam = await invokeServer(server, {
+    method: 'POST',
+    url: '/api/redteam/run',
+    token: custToken
+  });
+  assert.equal(custRedteam.status, 403);
+
+  // Login as Support Supervisor to approve the refund
+  const supLogin = await invokeServer(server, {
+    method: 'POST',
+    url: '/api/auth/login',
+    body: { email: 'supervisor@shopassist.local', password: 'admin123' }
+  });
+  assert.equal(supLogin.status, 200);
+  const supToken = supLogin.json().token;
+
   const decRes = await invokeServer(server, {
     method: 'POST',
     url: `/api/approvals/${approvalId}/decision`,
-    body: { decision: 'approve', reviewerName: 'Test Lead' }
+    token: supToken,
+    body: { decision: 'approve' }
   });
   assert.equal(decRes.status, 200);
   const decData = decRes.json();
   assert.equal(decData.ticket.status, 'APPROVED_AND_REFUNDED');
+  assert.equal(decData.ticket.reviewedBy, 'Support Supervisor');
 
   const schemaRes = await invokeServer(server, { method: 'GET', url: '/api/schema' });
   assert.equal(schemaRes.status, 200);
   assert.equal(schemaRes.json().toolSchemas.length, 4);
 
-  const resetRes = await invokeServer(server, { method: 'POST', url: '/api/reset' });
+  const resetRes = await invokeServer(server, { method: 'POST', url: '/api/reset', token: supToken });
   assert.equal(resetRes.status, 200);
 
-  const evalRes = await invokeServer(server, { method: 'POST', url: '/api/eval/run' });
+  const evalRes = await invokeServer(server, { method: 'POST', url: '/api/eval/run', token: supToken });
   assert.equal(evalRes.status, 200);
   assert.equal(evalRes.json().report.summary.taskSuccessRate, 100);
 
-  const monRes = await invokeServer(server, { method: 'GET', url: '/api/monitoring' });
+  const monRes = await invokeServer(server, { method: 'GET', url: '/api/monitoring', token: supToken });
   assert.equal(monRes.status, 200);
-  const monData = monRes.json();
-  assert.equal(monData.metrics.latestTaskSuccessRate, 100);
+  assert.equal(monRes.json().metrics.latestTaskSuccessRate, 100);
 });

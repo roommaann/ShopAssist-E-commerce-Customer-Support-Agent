@@ -108,7 +108,7 @@ export const EVAL_CASES = [
     prompt: 'Is the espresso machine BaristaFlow in stock?',
     expectedTools: ['product_catalogue'],
     expectedStatus: 'completed',
-    mustContain: ['SKU-ES500', 'In stock (5)']
+    mustContain: ['SKU-ES500', 'In stock (5 units)']
   },
   {
     id: 'EV-08',

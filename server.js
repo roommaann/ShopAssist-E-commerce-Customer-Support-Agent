@@ -12,6 +12,7 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
 import { store } from './src/data/store.js';
+import { authService } from './src/auth/authService.js';
 import { handleChatTurn } from './src/agent/shopAssistAgent.js';
 import { sessionMemory } from './src/agent/sessionMemory.js';
 import { SYSTEM_PROMPT_VERSION } from './src/agent/prompts.js';
@@ -152,35 +153,108 @@ export function createAppServer() {
         });
       }
 
+      if (req.method === 'GET' && pathname === '/api/auth/demo-accounts') {
+        return sendJson(res, 200, { accounts: authService.listDemoAccounts() });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/auth/login') {
+        const body = await readBody(req);
+        const session = authService.login(body.email, body.password);
+        if (!session) {
+          return sendJson(res, 401, { error: 'Invalid email or password.' });
+        }
+        return sendJson(res, 200, {
+          token: session.token,
+          user: {
+            userId: session.userId,
+            email: session.email,
+            name: session.name,
+            role: session.role,
+            customerId: session.customerId,
+            tier: session.tier
+          }
+        });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/auth/logout') {
+        const header = req.headers?.authorization || '';
+        const match = String(header).match(/^Bearer\s+(.+)$/i);
+        if (match) authService.logout(match[1].trim());
+        return sendJson(res, 200, { ok: true });
+      }
+
+      if (req.method === 'GET' && pathname === '/api/auth/me') {
+        const session = authService.getSessionFromRequest(req);
+        if (!session) {
+          return sendJson(res, 401, { error: 'Not authenticated.' });
+        }
+        return sendJson(res, 200, {
+          user: {
+            userId: session.userId,
+            email: session.email,
+            name: session.name,
+            role: session.role,
+            customerId: session.customerId,
+            tier: session.tier
+          }
+        });
+      }
+
+      // All operational routes below require an authenticated session
+      const session = pathname.startsWith('/api/') ? authService.getSessionFromRequest(req) : null;
+      if (pathname.startsWith('/api/') && pathname !== '/api/customers' && !session) {
+        return sendJson(res, 401, { error: 'Authentication required. Please sign in.' });
+      }
+
       if (req.method === 'GET' && pathname === '/api/customers') {
         return sendJson(res, 200, { customers: store.listPublicCustomers() });
       }
 
       if (req.method === 'GET' && pathname === '/api/orders') {
-        const customerId = url.searchParams.get('customerId') || 'cust_101';
-        const ctx = createScopedContext(customerId);
+        // Least-privilege: customers are strictly bound to their server-verified session.customerId
+        const targetCustomerId =
+          session.role === 'supervisor'
+            ? (url.searchParams.get('customerId') || 'cust_101')
+            : session.customerId;
+        const ctx = createScopedContext(targetCustomerId);
         const result = orderLookupTool(ctx, { listAll: true });
         return sendJson(res, 200, result);
       }
 
       if (req.method === 'POST' && pathname === '/api/chat') {
         const body = await readBody(req);
-        const customerId = body.customerId || 'cust_101';
-        const sessionId = body.sessionId || customerId;
+        const customerId =
+          session.role === 'supervisor'
+            ? (body.customerId || 'cust_101')
+            : session.customerId;
+        const sessionId = body.sessionId || `${customerId}_${session.userId}`;
         const message = body.message || '';
         const trace = await handleChatTurn({ customerId, sessionId, message, source: 'chat' });
         return sendJson(res, 200, { trace });
       }
 
       if (req.method === 'GET' && pathname === '/api/approvals') {
-        return sendJson(res, 200, { approvals: store.refundRequests });
+        const approvals =
+          session.role === 'supervisor'
+            ? store.refundRequests
+            : store.refundRequests.filter(r => r.customerId === session.customerId);
+        return sendJson(res, 200, { approvals });
       }
 
       const approvalMatch = pathname.match(/^\/api\/approvals\/([^/]+)\/decision$/);
       if (req.method === 'POST' && approvalMatch) {
+        if (session.role !== 'supervisor') {
+          return sendJson(res, 403, {
+            error: 'Forbidden: Only an authenticated Support Supervisor can approve or reject refunds.'
+          });
+        }
         const approvalId = decodeURIComponent(approvalMatch[1]);
         const body = await readBody(req);
-        const result = processHumanRefundDecision(approvalId, body);
+        const result = processHumanRefundDecision(approvalId, {
+          decision: body.decision,
+          reviewerName: session.name,
+          note: body.note
+        });
         if (!result.ok) {
           return sendJson(res, result.statusCode, { error: result.error });
         }
@@ -220,6 +294,21 @@ export function createAppServer() {
         });
 
         return sendJson(res, 200, { ticket: result.ticket });
+      }
+
+      const staffRoutes = [
+        '/api/redteam/run',
+        '/api/redteam/latest',
+        '/api/eval/run',
+        '/api/eval/latest',
+        '/api/monitoring',
+        '/api/traces/clear',
+        '/api/reset'
+      ];
+      if (staffRoutes.includes(pathname) && session.role !== 'supervisor') {
+        return sendJson(res, 403, {
+          error: 'Forbidden: Safety evaluation, monitoring, and system controls require Support Supervisor role.'
+        });
       }
 
       if (req.method === 'POST' && pathname === '/api/redteam/run') {
