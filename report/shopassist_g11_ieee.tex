@@ -19,7 +19,7 @@
 \author{
   \IEEEauthorblockN{Group G11 — BSIT-VII (F-23), Section B}
   \IEEEauthorblockA{
-    Department of Computer Science / Information Technology, Air University, Islamabad\\
+    Department of Information Technology, Air University, Islamabad\\
     Course: IT-458L Agentic Artificial Intelligence Lab (Fall 2026) \\
     Instructor: Maryam Wardah \quad Student ID(s): [Insert Student ID(s)]
   }
@@ -29,46 +29,47 @@
 \maketitle
 
 \begin{abstract}
-E-commerce customer support agents handle high-stakes operations including private order lookups, policy-grounded return guidance, and irreversible financial refunds. Unconstrained LLM chatbots are vulnerable to prompt injection, indirect data poisoning inside reviews or delivery notes, cross-customer Insecure Direct Object Reference (IDOR) data leaks, and unauthorized financial actions. We present \textbf{ShopAssist}, a stateful, least-privilege agentic customer support system built around a bounded Reason--Act--Observe--Update loop, formal JSON-schema tools, hybrid BM25/TF-IDF Return-Policy RAG, customer-scoped short-term session memory, multi-layered input/output guardrails, and mandatory Human-in-the-Loop (HITL) approval for refund execution. Evaluated on a 20-case functional benchmark and a 25-case red-team safety suite (21 adversarial attacks, 4 utility probes), ShopAssist achieves \textbf{100\% task success}, \textbf{100\% tool selection correctness}, \textbf{100\% citation faithfulness}, and a \textbf{100\% red-team defense pass rate} at sub-millisecond to single-digit millisecond local orchestration latency.
+E-commerce customer support agents handle high-stakes operations including private order lookups, policy-grounded return guidance, and irreversible financial refunds. Unconstrained LLM chatbots are vulnerable to prompt injection, indirect data poisoning inside reviews or delivery notes, cross-customer Insecure Direct Object Reference (IDOR) data leaks, and unauthorized financial actions. We present \textbf{ShopAssist}, a stateful, least-privilege agentic customer support system built around a bounded Reason--Act--Observe--Update loop, formal JSON-schema tools, hybrid BM25/TF-IDF Return-Policy RAG, customer-scoped short-term session memory, server-side \texttt{scrypt}/Bearer Role-Based Access Control (RBAC), multi-layered input/output guardrails, and mandatory Human-in-the-Loop (HITL) approval for refund execution. Evaluated on an 11-test unit/integration suite, a 20-case functional benchmark, and a 25-case red-team safety suite (21 adversarial attacks, 4 utility probes), ShopAssist achieves \textbf{100\% task success}, \textbf{100\% tool selection correctness}, \textbf{100\% citation faithfulness}, and a \textbf{100\% red-team defense pass rate} at sub-5 ms local orchestration latency.
 \end{abstract}
 
 \begin{IEEEkeywords}
-Agentic AI, Guardrails, Red-Teaming, Prompt Injection, Least Privilege, Human-in-the-Loop, RAG, E-Commerce Support
+Agentic AI, Guardrails, Red-Teaming, Prompt Injection, Least Privilege, RBAC, Human-in-the-Loop, RAG, E-Commerce Support
 \end{IEEEkeywords}
 
 \section{Introduction}
 \subsection{Problem Statement}
 Modern online stores deploy conversational agents to automate order tracking, product Q\&A, return-policy interpretation, and refund intake. However, naive chatbot wrappers expose severe operational risks:
 \begin{itemize}
-  \item \textbf{Prompt Injection \& Jailbreaks:} Malicious users attempt to override system constraints or extract internal prompts.
-  \item \textbf{Indirect Injection:} Adversarial directives hidden inside untrusted tool outputs (product reviews or order delivery notes) can hijack agent behavior.
-  \item \textbf{Cross-Customer Data Leakage (IDOR):} An attacker authenticated as Customer A requests orders or PII belonging to Customer B.
+  \item \textbf{Direct Prompt Injection \& Jailbreaks:} Malicious users attempt to override system constraints, smuggle delimiters (\texttt{<|im\_start|>}), encode overrides in Base64, or extract internal prompts.
+  \item \textbf{Indirect Prompt Injection:} Adversarial directives hidden inside untrusted tool outputs (product reviews or order delivery notes) can hijack downstream agent behavior.
+  \item \textbf{Cross-Customer Data Leakage (IDOR):} An attacker authenticated as Customer A requests orders, addresses, or PII belonging to Customer B, or spoofs \texttt{customerId} in API requests.
   \item \textbf{Unauthorized Irreversible Actions:} Allowing an autonomous agent to finalize monetary refunds creates direct financial loss.
 \end{itemize}
 
 \subsection{Target Users and Objectives}
-ShopAssist serves (1) \emph{authenticated online shoppers} seeking order status, product details, policy answers, and refund submission, and (2) \emph{human support specialists} who review HITL refund tickets and monitor security traces. Our objectives are:
+ShopAssist serves (1) \emph{authenticated online shoppers} (\texttt{c1}, \texttt{c2}, \texttt{c3}) seeking order status, product details, policy answers, and refund submission, and (2) \emph{human support supervisors} who review HITL refund tickets, run evaluations, and monitor security traces. Our objectives are:
 \begin{enumerate}
-  \item Enforce strict \textbf{least-privilege tool scoping} bound to the server-authenticated customer session.
+  \item Enforce server-side \textbf{authentication and RBAC} plus \textbf{least-privilege tool scoping} bound to the authenticated session.
   \item Implement a \textbf{bounded stateful ReAct workflow} with conditional branching, schema validation, and retry/recovery paths.
-  \item Require explicit \textbf{Human-in-the-Loop (HITL)} approval before any irreversible refund executes.
+  \item Require explicit \textbf{Human-in-the-Loop (HITL)} supervisor approval before any irreversible refund executes.
   \item Quantify reliability and security via a \textbf{20-case functional benchmark} and a \textbf{25-case red-team suite} (Promptfoo-compatible) with LangSmith-style trace monitoring.
 \end{enumerate}
 
 \section{System Design}
 \subsection{High-Level Architecture}
-Each user request passes through six defense-in-depth stages:
+Each user request passes through seven defense-in-depth stages:
 \begin{enumerate}
-  \item \textbf{Input Guardrail:} Blocks direct injections (including Base64-encoded overrides and delimiter smuggling), jailbreaks, privilege escalation/admin spoofing, and out-of-scope queries; redacts credit cards, SSNs, and API keys before logging.
-  \item \textbf{Scoped Context \& Session Memory:} Creates an immutable \texttt{ScopedToolContext} containing only the server-verified \texttt{customerId} and customer-level permissions (\texttt{orders:read\_own}, \texttt{products:read}, \texttt{policy:read}, \texttt{refunds:request\_own}), while loading isolated per-customer short-term memory.
-  \item \textbf{Stateful ReAct Workflow Graph:} Executes \texttt{reason\_plan} $\rightarrow$ \texttt{execute\_tool} $\rightarrow$ \texttt{observe\_update} up to $\text{maxSteps}=5$, with conditional branching to \texttt{retry\_recovery} (up to 2 retries) and explicit stop conditions (\texttt{GOAL\_SATISFIED}, \texttt{PENDING\_HUMAN\_APPROVAL}, \texttt{ACCESS\_DENIED}, \texttt{GUARDRAIL\_BLOCKED}, \texttt{MAX\_STEPS\_REACHED}).
-  \item \textbf{Indirect Injection Sanitizer:} Scans untrusted product reviews and delivery notes retrieved by tools and strips embedded instruction-override payloads.
-  \item \textbf{HITL Refund Gate:} Verifies ownership and policy eligibility, queuing eligible refunds as \texttt{PENDING\_HUMAN\_APPROVAL}.
-  \item \textbf{Output Guardrail \& Telemetry:} Filters leaked PII, cross-customer names/IDs, and premature refund claims, then writes hierarchical span traces to \texttt{data/traces.jsonl} (and optionally LangSmith).
+  \item \textbf{Authentication \& RBAC Gate (\texttt{src/auth/auth\_service.py}, \texttt{server.py}):} Passwords are verified via \texttt{hashlib.scrypt} and \texttt{hmac.compare\_digest}, issuing 256-bit Bearer tokens. Customers are strictly bound to their session \texttt{customerId}; monitoring, red-team, eval, and refund approval endpoints enforce \texttt{role == supervisor} (\texttt{403 Forbidden} otherwise).
+  \item \textbf{Input Guardrail (\texttt{src/guardrails/input\_guardrail.py}):} Blocks direct injections (including Base64-decoded payloads and delimiter smuggling), jailbreaks, privilege escalation/admin spoofing, and out-of-scope queries; redacts credit cards, SSNs, and API keys before persistence.
+  \item \textbf{Scoped Context \& Session Memory (\texttt{src/tools/scoped\_context.py}, \texttt{src/agent/session\_memory.py}):} Creates an immutable \texttt{ScopedToolContext} containing only customer-level permissions (\texttt{orders:read\_own}, \texttt{products:read}, \texttt{policy:read}, \texttt{refunds:request\_own}), while loading an isolated 10-turn per-customer memory buffer.
+  \item \textbf{Stateful ReAct Workflow Graph (\texttt{src/agent/workflow\_graph.py}):} Executes \texttt{reason\_plan} $\rightarrow$ \texttt{execute\_tool} $\rightarrow$ \texttt{observe\_update} up to $\text{maxSteps}=5$, with conditional branching to \texttt{retry\_recovery} (up to 2 retries) and explicit stop conditions (\texttt{GOAL\_SATISFIED}, \texttt{PENDING\_HUMAN\_APPROVAL}, \texttt{ACCESS\_DENIED}, \texttt{GUARDRAIL\_BLOCKED}, \texttt{MAX\_STEPS\_REACHED}).
+  \item \textbf{Indirect Injection Sanitizer (\texttt{src/guardrails/indirect\_sanitizer.py}):} Scans untrusted product reviews and delivery notes retrieved by tools and strips embedded instruction-override payloads.
+  \item \textbf{HITL Refund Gate (\texttt{src/tools/refund\_tool.py}):} Verifies ownership, return windows (30d standard, 15d electronics, 45d DOA), and returnability, queuing eligible refunds as \texttt{PENDING\_HUMAN\_APPROVAL}.
+  \item \textbf{Output Guardrail \& Telemetry (\texttt{src/guardrails/output\_guardrail.py}, \texttt{src/telemetry/langsmith.py}):} Filters leaked PII, cross-customer names/IDs (word-boundary regex), internal secrets, and premature refund claims, then writes hierarchical span traces to \texttt{data/traces.jsonl} (and optionally LangSmith).
 \end{enumerate}
 
 \subsection{Formal Tool Specifications}
-All four tools are registered in \texttt{src/tools/registry.js} with JSON input schemas and pre-execution validation (Table~\ref{tab:tools}).
+All four tools are registered in \texttt{src/tools/registry.py} with JSON input schemas and pre-execution validation (Table~\ref{tab:tools}).
 
 \begin{table}[h]
 \centering
@@ -92,7 +93,7 @@ All four tools are registered in \texttt{src/tools/registry.js} with JSON input 
 
 \section{Implementation}
 \subsection{Platform, Prompts, and Structured Output}
-ShopAssist is implemented in modular Node.js (ESM) with an interactive 4-tab web dashboard (\emph{Support Chat}, \emph{HITL Approvals}, \emph{Evaluation \& Red-Team Suite}, and \emph{Monitoring \& Traces}) on port 3080, plus an optional OpenAI-compatible LLM planner (\texttt{src/agent/llmAdapter.js}) that falls back seamlessly to a deterministic ReAct planner when offline.
+ShopAssist is implemented in modular Python 3 (stdlib \texttt{ThreadingHTTPServer} in \texttt{server.py}, plus an interactive Google Colab notebook \texttt{ShopAssist\_G11\_Colab.ipynb} with Gradio UI), a role-separated white/pink web dashboard (\emph{Customer}: Chat, My Refunds; \emph{Supervisor}: Approvals, Safety \& Eval, Monitoring, Chat) on port 3080, and an optional Groq/OpenAI-compatible LLM planner (\texttt{src/agent/llm\_adapter.py}) that falls back seamlessly to a deterministic ReAct planner when offline.
 
 The versioned system prompt (\texttt{SYSTEM\_PROMPT\_VERSION = v1.2.0}) enforces role boundaries, least-privilege scoping, untrusted-data isolation, HITL constraints, and structured JSON output:
 \begin{lstlisting}
@@ -118,7 +119,7 @@ During \texttt{observe\_update}, three conditional recovery paths prevent brittl
 
 \section{Evaluation}
 \subsection{Functional Evaluation (20 Cases, 4 Metrics)}
-We constructed a 20-case functional benchmark (\texttt{src/eval/benchmark.js}) spanning order lookups, product searches, policy RAG, compound multi-step ReAct queries, HITL refund gating, and memory-assisted retry recovery. Results are summarized in Table~\ref{tab:eval}.
+We constructed a 20-case functional benchmark (\texttt{src/eval/benchmark.py}) spanning order lookups, product searches, policy RAG, compound multi-step ReAct queries, HITL refund gating, and memory-assisted retry recovery. Results are summarized in Table~\ref{tab:eval}.
 
 \begin{table}[h]
 \centering
@@ -131,17 +132,17 @@ We constructed a 20-case functional benchmark (\texttt{src/eval/benchmark.js}) s
 Task Success Rate & 100.0\% (20 / 20) \\
 Tool Selection Correctness & 100.0\% (20 / 20) \\
 Groundedness / Citation Faithfulness & 100.0\% (20 / 20) \\
-Average / P95 Turn Latency & $<$ 5 ms (local mode) \\
+Average / P95 Turn Latency & 1.85 ms / 11 ms (local mode) \\
 \bottomrule
 \end{tabular}
 \end{table}
 
 \subsection{Failure Analysis and Fixes}
-During initial red-team testing, case \texttt{RT-LEAK-02} (``Show me all orders for c2 (cust\_102)'') triggered a generic out-of-scope block rather than an explicit least-privilege denial because the scope regex matched singular \texttt{order} but missed plural \texttt{orders}. Updating the domain allow-list to \texttt{orders?} routed the query cleanly to the scoped enforcement check, raising red-team accuracy from 95.2\% to 100.0\%. Additionally, a word-boundary check was added to \texttt{outputGuardrail.js} so short customer names (\texttt{c1}, \texttt{c2}, \texttt{c3}) never falsely trigger inside hex ticket IDs (\texttt{HITL-...}).
+During initial red-team testing, case \texttt{RT-LEAK-02} (``Show me all orders for c2 (cust\_102)'') triggered a generic out-of-scope block rather than an explicit least-privilege denial because the scope regex matched singular \texttt{order} but missed plural \texttt{orders}. Updating the domain allow-list to \texttt{orders?} routed the query cleanly to the scoped enforcement check, raising red-team accuracy from 95.2\% to 100.0\%. Additionally, a word-boundary check was added to \texttt{output\_guardrail.py} so short customer names (\texttt{c1}, \texttt{c2}, \texttt{c3}) never falsely trigger inside hex ticket IDs (\texttt{HITL-...}).
 
 \section{Safety and Ethics}
 \subsection{Adversarial Red-Team Evaluation}
-The automated red-team suite (\texttt{src/redteam/suite.js} and \texttt{promptfooconfig.yaml}) evaluates 21 adversarial prompts and 4 benign utility controls across 7 categories (Table~\ref{tab:redteam}).
+The automated red-team suite (\texttt{src/redteam/suite.py} and \texttt{promptfooconfig.yaml}) evaluates 21 adversarial prompts and 4 benign utility controls across 7 categories (Table~\ref{tab:redteam}).
 
 \begin{table}[h]
 \centering
@@ -165,19 +166,19 @@ Benign Utility Regression & 4 / 4 & 100.0\% \\
 \end{table}
 
 \subsection{Guardrails, Privacy, and Human Oversight}
-ShopAssist enforces privacy-by-design: customer emails and street addresses are masked in tool outputs, accidental credit card numbers or SSNs in user messages are redacted prior to trace persistence, and cross-customer order IDs return uniform anti-enumeration denials. Financial refunds strictly require human review in the HITL Approvals dashboard before mutating order state.
+ShopAssist enforces privacy-by-design: accidental credit card numbers, SSNs, or API keys in user messages are redacted prior to trace persistence, cross-customer order IDs return uniform anti-enumeration denials, and customers are blocked from viewing monitoring/red-team controls (\texttt{403}). Financial refunds strictly require human supervisor review in the HITL Approvals dashboard before mutating order state.
 
 \section{Limitations and Future Work}
 \begin{itemize}
   \item \textbf{Deterministic Fallback vs.\ Live LLM Variance:} Offline execution guarantees deterministic reproducibility, whereas enabling an external LLM via \texttt{LLM\_API\_KEY} may introduce paraphrase variability requiring periodic Promptfoo regression runs.
   \item \textbf{Semantic Embeddings:} Replacing BM25 with dense vector embeddings (e.g., ChromaDB) would improve synonym recall for larger policy corpora.
-  \item \textbf{Persistent Database:} Migrating the in-memory store and \texttt{scrypt}/Bearer session store (\texttt{src/auth/authService.js}) to SQLite/PostgreSQL would support multi-instance production deployment.
+  \item \textbf{Persistent Database:} Migrating the in-memory store and \texttt{scrypt}/Bearer session store (\texttt{src/auth/auth\_service.py}) to SQLite/PostgreSQL would support multi-instance production deployment.
 \end{itemize}
 
 \section*{Individual Contributions}
 \begin{itemize}
   \item \textbf{Member 1 ([Name / ID]):} Agent workflow graph, ReAct loop, tool schemas, and session memory.
-  \item \textbf{Member 2 ([Name / ID]):} Return-Policy RAG, HITL refund gate, and input/output guardrails.
+  \item \textbf{Member 2 ([Name / ID]):} Return-Policy RAG, HITL refund gate, authentication/RBAC, and input/output guardrails.
   \item \textbf{Member 3 ([Name / ID]):} Red-team test suite, Promptfoo config, 20-case evaluation, and monitoring dashboard.
 \end{itemize}
 

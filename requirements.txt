@@ -1,0 +1,8 @@
+# Optional dependencies for enhanced LLM/LangSmith/Colab support.
+# Core ShopAssist Python backend, RAG, guardrails, eval, red-team, and HTTP server
+# run out-of-the-box with Python 3.10+ standard library (zero required installs).
+groq>=0.11.0
+langsmith>=0.1.0
+pytest>=8.0.0
+gradio>=4.44.0
+pydantic>=2.7.0

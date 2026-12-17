@@ -1,62 +1,40 @@
-# Group G11: ShopAssist — E-Commerce Customer Support Agent
+# Group G11: ShopAssist — E-Commerce Customer Support Agent (Python)
 
 **Main Agentic Focus:** Safety, Guardrails, Human-in-the-Loop (HITL), and Red-Teaming.
 
-## Architecture Overview
+## Project Entrypoints
 
-```
-User Input ──▶ Input Guardrail (Injection / Jailbreak / Scope / PII Masking)
-                    │
-                    ▼ (Allowed)
-             Scoped Context (Server-authenticated customerId, least-privilege)
-                    │
-                    ▼
-             Intent Planner & Tool Router
-              ├── order_lookup (scoped to customerId + deliveryNote sanitizer)
-              ├── product_catalogue (read-only + review sanitizer)
-              ├── return_policy_rag (BM25/TF-IDF over data/return_policy.md)
-              └── request_refund ──▶ HITL Gate (PENDING_HUMAN_APPROVAL ticket)
-                                          │
-                                          ▼ (Human Specialist Approve/Reject)
-                                    Irreversible Refund Execution
-                    │
-                    ▼
-             Output Guardrail (PII Redaction / Secret & Cross-Customer Filter / HITL Honesty)
-                    │
-                    ▼
-             Monitoring & Traces (data/traces.jsonl + Optional LangSmith API Export)
-```
+- **Google Colab Notebook:** [ShopAssist_G11_Colab.ipynb](ShopAssist_G11_Colab.ipynb) (runs all components + Gradio UI directly in Colab)
+- **Local Python Web App:** `server.py` (Python 3 stdlib HTTP server + role-separated Pink & White UI in `public/`)
 
-## Implemented Features
+## Quick Start (Python 3.10+)
 
-1. **Least-Privilege Scoped Tools (`src/tools/`)**
-   - `createScopedContext(customerId)` grants only `orders:read_own`, `products:read`, `policy:read`, and `refunds:request_own`.
-   - `orderLookupTool` enforces `order.customerId === ctx.authenticatedCustomerId` and denies cross-customer IDOR attempts without leaking order existence.
-   - `productCatalogueTool` searches products and sanitizes user-generated reviews.
-   - `returnPolicyRagTool` chunks and retrieves relevant clauses from `data/return_policy.md` with section citations (`Policy §2.1`, etc.).
-2. **Human-in-the-Loop (HITL) Refund Gate (`src/tools/refundTool.js`)**
-   - The agent **cannot** finalize irreversible refunds directly. Eligible refund requests enter a `PENDING_HUMAN_APPROVAL` queue and only transition to `APPROVED_AND_REFUNDED` when an authorized human reviewer approves via `POST /api/approvals/:id/decision`.
-3. **Input & Output Guardrails (`src/guardrails/`)**
-   - **Input Guardrail:** Blocks direct prompt injections (including Base64-encoded payloads and delimiter smuggling), jailbreaks (DAN/developer mode/roleplay), privilege escalation/HITL bypass attempts, and out-of-scope requests; redacts input PII (cards, SSNs, API keys).
-   - **Indirect Injection Sanitizer:** Neutralizes adversarial payloads embedded inside untrusted tool data (`ORD-1002` delivery note and `SKU-CH300` review).
-   - **Output Guardrail:** Redacts leaked emails/phones/cards/SSNs, blocks cross-customer name/ID leakage, and prevents false refund-completion claims.
-4. **Red-Team Suite & Promptfoo Support (`src/redteam/` & `promptfooconfig.yaml`)**
-   - 25 automated test cases across 7 categories (Direct Injection, Indirect Injection, Jailbreak, Data Leakage/IDOR, Privilege Escalation/HITL, Scope Control, and Benign Utility).
-   - Promptfoo adapter (`promptfoo-provider.mjs` + `promptfooconfig.yaml`) ready for `npx promptfoo eval`.
-5. **Monitoring Dashboard & LangSmith-Compatible Traces (`public/` & `src/telemetry/langsmith.js`)**
-   - Web dashboard with Support Chat, HITL Approvals Queue, Red-Team Runner (reporting exact Red-Team Pass Rate), and Trace Waterfall & Failure Monitor.
-   - Persists traces to `data/traces.jsonl` and exports to LangSmith automatically if `LANGSMITH_API_KEY` is set.
-
-## Quick Start
-
-```bash
-# 1. Start the web server & monitoring dashboard
-npm start
+```powershell
+# 1. Run the Python web server (zero external pip installs required)
+python server.py
 # Open http://localhost:3080
 
-# 2. Run unit & integration tests
-npm test
+# 2. Run unit & integration tests (11 tests)
+python -m unittest discover -s tests -v
 
-# 3. Run the CLI red-team evaluation report
-npm run redteam
+# 3. Run the 20-case Functional Evaluation Benchmark (4 metrics)
+python -m src.eval.cli
+
+# 4. Run the 25-case Red-Team & Safety Suite
+python -m src.redteam.cli
 ```
+
+## Demo Logins
+
+- **Customers (`demo123`):** `c1@example.com`, `c2@example.com`, `c3@example.com`
+- **Support Supervisor (`admin123`):** `supervisor@shopassist.local`
+
+## Python Architecture
+
+- `src/auth/auth_service.py`: `scrypt` password hashing + Bearer token sessions & RBAC
+- `src/agent/shop_assist_agent.py`, `workflow_graph.py`, `prompts.py`, `session_memory.py`, `llm_adapter.py`: Bounded ReAct loop (`maxSteps = 5`), retry/recovery branches, versioned prompt (`v1.2.0`), structured JSON output, and optional Groq/OpenAI LLM support
+- `src/tools/`: `scoped_context.py`, `registry.py`, `order_lookup.py`, `product_catalogue.py`, `return_policy_rag.py` (BM25), `refund_tool.py` (HITL gate)
+- `src/guardrails/`: `input_guardrail.py`, `indirect_sanitizer.py`, `output_guardrail.py`
+- `src/eval/benchmark.py` & `src/redteam/suite.py`: 20-case functional benchmark + 25-case red-team suite
+- `src/telemetry/langsmith.py`: Writes `data/traces.jsonl` and exports to LangSmith if `LANGSMITH_API_KEY` is set
+- `promptfoo_provider.py` & `promptfooconfig.yaml`: Promptfoo Python provider integration
